@@ -1,6 +1,6 @@
 # One Dockerfile for every JVM service: docker build --build-arg SERVICE=<module> services/
 # Unit tests run in the build. Integration tests (*IT) need Docker and run in `mvn verify`.
-FROM maven:3.9-eclipse-temurin-25 AS build
+FROM maven:3.10.2-eclipse-temurin-27 AS build
 ARG SERVICE
 WORKDIR /build
 COPY . .
