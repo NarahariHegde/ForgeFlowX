@@ -1,5 +1,5 @@
 # Build and test the app, then serve it from the unprivileged nginx image that is also the edge gateway.
-FROM node:24-alpine AS build
+FROM node:26-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
