@@ -37,9 +37,9 @@ jobs:
       REGISTRY: ghcr.io/${{ github.repository_owner }}
       NAMESPACE: forgeflow
     steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
-      - uses: azure/setup-kubectl@v4
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
+      - uses: azure/setup-kubectl@v5
 
       - name: Check that every image of this version exists
         env:
