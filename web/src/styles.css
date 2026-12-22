@@ -1,0 +1,210 @@
+@import "tailwindcss";
+@import "@fontsource-variable/inter/wght.css";
+
+/*
+ * ForgeFlow design tokens. Every colour is a role, defined once for both themes with
+ * light-dark(): the theme is chosen by color-scheme, which main.tsx sets on <html>
+ * (data-theme) from the user's preference or the operating system.
+ *
+ * Status colours mean state (good / warning / critical) and are never used for anything
+ * else; they always come with a label or an icon, never alone.
+ */
+:root {
+  color-scheme: light dark;
+
+  --bg: light-dark(#f5f6f8, #0b0d10);
+  --surface: light-dark(#ffffff, #14171c);
+  --surface-2: light-dark(#f3f4f7, #1a1e24);
+  --surface-3: light-dark(#e9ebf0, #232831);
+  --border: light-dark(#e2e5ea, #262b33);
+  --border-strong: light-dark(#cdd2da, #363c46);
+  --fg: light-dark(#14171d, #e9ebef);
+  --fg-muted: light-dark(#596273, #9ba3b0);
+  --fg-subtle: light-dark(#848d9b, #6f7885);
+
+  --accent: light-dark(#2459d6, #5b93f7);
+  --accent-hover: light-dark(#1d4bb8, #79a7fa);
+  --accent-fg: light-dark(#ffffff, #0b1426);
+  --accent-subtle: light-dark(#ebf1fe, #172338);
+  --accent-text: light-dark(#1f50c2, #8fb6fb);
+
+  --success: light-dark(#0aac23, #0aac23);
+  --success-text: light-dark(#0b6b1f, #5fcf6c);
+  --success-subtle: light-dark(#e8f6ea, #12261a);
+  --warning: light-dark(#e09a00, #fbb315);
+  --warning-text: light-dark(#8a5300, #f6c453);
+  --warning-subtle: light-dark(#fdf3dc, #2b2312);
+  --danger: light-dark(#dc3c3d, #e5585a);
+  --danger-text: light-dark(#b3261e, #ff8f8a);
+  --danger-subtle: light-dark(#fdeceb, #301819);
+  --info: light-dark(#257de0, #338ced);
+  --info-text: light-dark(#1d5fb4, #84b9f3);
+  --info-subtle: light-dark(#e8f1fc, #142335);
+  --progress: light-dark(#6a4ce2, #9887ef);
+  --progress-text: light-dark(#5235c4, #b3a6f5);
+  --progress-subtle: light-dark(#f0ecfd, #1f1b35);
+
+  /* Charts (see the data-visualisation rules: thin marks, hairline grid, fixed series order). */
+  --chart-series-1: light-dark(#257de0, #338ced);
+  --chart-series-2: light-dark(#f47230, #e76624);   /* validated categorical slot 2 (orange) */
+  --chart-grid: light-dark(#eceef2, #242930);
+  --chart-axis: light-dark(#c2c7cf, #424852);
+  --chart-reference: light-dark(#666d78, #9ca3ae);
+
+  --ring: color-mix(in oklab, var(--accent) 55%, transparent);
+  --shadow-color: light-dark(rgb(15 23 42 / 0.08), rgb(0 0 0 / 0.5));
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+@theme inline {
+  --font-sans: "Inter Variable", "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", "SF Mono", Consolas, "Liberation Mono", monospace;
+
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-fg: var(--fg);
+  --color-fg-muted: var(--fg-muted);
+  --color-fg-subtle: var(--fg-subtle);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-fg: var(--accent-fg);
+  --color-accent-subtle: var(--accent-subtle);
+  --color-accent-text: var(--accent-text);
+  --color-success: var(--success);
+  --color-success-text: var(--success-text);
+  --color-success-subtle: var(--success-subtle);
+  --color-warning: var(--warning);
+  --color-warning-text: var(--warning-text);
+  --color-warning-subtle: var(--warning-subtle);
+  --color-danger: var(--danger);
+  --color-danger-text: var(--danger-text);
+  --color-danger-subtle: var(--danger-subtle);
+  --color-info: var(--info);
+  --color-info-text: var(--info-text);
+  --color-info-subtle: var(--info-subtle);
+  --color-progress: var(--progress);
+  --color-progress-text: var(--progress-text);
+  --color-progress-subtle: var(--progress-subtle);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-series-1);
+  --color-chart-2: var(--chart-series-2);
+  --color-chart-grid: var(--chart-grid);
+  --color-chart-axis: var(--chart-axis);
+  --color-chart-reference: var(--chart-reference);
+
+  --shadow-xs: 0 1px 2px var(--shadow-color);
+  --shadow-card: 0 1px 2px var(--shadow-color), 0 1px 3px -1px var(--shadow-color);
+  --shadow-pop: 0 10px 30px -8px var(--shadow-color), 0 4px 10px -4px var(--shadow-color);
+
+  --animate-pulse-ring: pulse-ring 1.8s ease-out infinite;
+  --animate-fade-in: fade-in 160ms ease-out;
+}
+
+@keyframes pulse-ring {
+  0% { box-shadow: 0 0 0 0 color-mix(in oklab, currentColor 45%, transparent); }
+  100% { box-shadow: 0 0 0 7px transparent; }
+}
+
+@keyframes fade-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes sheet-in {
+  from { transform: translateX(24px); opacity: 0; }
+  to { transform: none; opacity: 1; }
+}
+
+@keyframes modal-in {
+  from { transform: translateY(8px) scale(0.98); opacity: 0; }
+  to { transform: none; opacity: 1; }
+}
+
+@layer base {
+  html {
+    background: var(--bg);
+    -webkit-text-size-adjust: 100%;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    @apply bg-bg font-sans text-sm text-fg;
+    font-feature-settings: "cv11", "ss01";
+    min-height: 100dvh;
+  }
+
+  /* A modal dialog locks the page behind it (no script, so the Content-Security-Policy stays strict). */
+  html:has(dialog[open]:modal) {
+    overflow: hidden;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background: color-mix(in oklab, var(--accent) 22%, transparent);
+  }
+
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
+  dialog {
+    color: inherit;
+    max-width: none;
+    max-height: none;
+  }
+
+  dialog::backdrop {
+    background: rgb(8 11 16 / 0.42);
+    backdrop-filter: blur(2px);
+  }
+
+  dialog.modal[open] {
+    animation: modal-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  dialog.sheet[open] {
+    animation: sheet-in 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  input[type="date"]::-webkit-calendar-picker-indicator {
+    opacity: 0.6;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+@layer utilities {
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .scrollbar-thin {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+}

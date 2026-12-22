@@ -1,0 +1,157 @@
+{{- $ctx := dict "root" . "name" "web" }}
+{{ include "forgeflow.serviceAccount" $ctx }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  labels:
+    {{- include "forgeflow.labels" . | nindent 4 }}
+    {{- include "forgeflow.selector" $ctx | nindent 4 }}
+spec:
+  replicas: {{ .Values.web.replicas }}
+  selector:
+    matchLabels:
+      {{- include "forgeflow.selector" $ctx | nindent 6 }}
+  strategy:
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  template:
+    metadata:
+      labels:
+        {{- include "forgeflow.labels" . | nindent 8 }}
+        {{- include "forgeflow.selector" $ctx | nindent 8 }}
+    spec:
+      serviceAccountName: forgeflow-web
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "forgeflow.podSecurityContext" . | nindent 8 }}
+        fsGroup: 101   # nginx group: lets the entrypoint write the rendered config into the emptyDir
+      {{- include "forgeflow.scheduling" . | nindent 6 }}
+      containers:
+        - name: web
+          image: {{ include "forgeflow.image" (dict "root" . "image" .Values.web.image) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: OIDC_AUTHORITY
+              value: {{ required "oidc.issuerUri is required" .Values.oidc.issuerUri | quote }}
+            - name: OIDC_ORIGIN
+              value: {{ include "forgeflow.oidcOrigin" . | quote }}
+            - name: OIDC_CLIENT_ID
+              value: {{ .Values.oidc.webClientId | quote }}
+            # Full names: the gateway resolves these itself at runtime and does not use DNS search domains.
+            {{- range $name, $svc := .Values.services }}
+            - name: {{ $name | upper | replace "-" "_" }}_UPSTREAM
+              value: "{{ $name }}.{{ $.Release.Namespace }}.svc.{{ $.Values.clusterDomain }}:{{ $svc.port }}"
+            {{- end }}
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.web.resources | nindent 12 }}
+          securityContext:
+            {{- include "forgeflow.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            - { name: nginx-conf, mountPath: /etc/nginx/conf.d }   # written from the template at start-up
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: nginx-conf
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  labels:
+    {{- include "forgeflow.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "forgeflow.selector" $ctx | nindent 4 }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web
+  labels:
+    {{- include "forgeflow.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "forgeflow.selector" $ctx | nindent 6 }}
+{{- if .Values.ingress.enabled }}
+{{- $annotations := dict }}
+{{- if .Values.ingress.nginxDefaults }}
+{{- $annotations = dict
+      "nginx.ingress.kubernetes.io/ssl-redirect" "true"
+      "nginx.ingress.kubernetes.io/force-ssl-redirect" "true"
+      "nginx.ingress.kubernetes.io/proxy-body-size" "64k"
+      "nginx.ingress.kubernetes.io/proxy-connect-timeout" "5"
+      "nginx.ingress.kubernetes.io/proxy-read-timeout" "30"
+      "nginx.ingress.kubernetes.io/limit-rps" "50" }}
+{{- /* HSTS: ingress-nginx sends it for TLS hosts by default (controller ConfigMap key `hsts`). */}}
+{{- end }}
+{{- with .Values.ingress.certManager.clusterIssuer }}
+{{- $_ := set $annotations "cert-manager.io/cluster-issuer" . }}
+{{- end }}
+{{- $annotations = merge (deepCopy (.Values.ingress.annotations | default dict)) $annotations }}
+---
+# North-south entry: TLS ends here; everything behind it is the edge gateway (web), which routes /api/*.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: forgeflow
+  labels:
+    {{- include "forgeflow.labels" . | nindent 4 }}
+  {{- with $annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  tls:
+    - hosts: [{{ required "ingress.host is required" .Values.ingress.host | quote }}]
+      secretName: {{ required "ingress.tlsSecretName is required" .Values.ingress.tlsSecretName }}
+  rules:
+    - host: {{ .Values.ingress.host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port: { name: http }
+{{- end }}
+{{- if .Values.gatewayApi.enabled }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: forgeflow
+  labels:
+    {{- include "forgeflow.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    {{- toYaml (required "gatewayApi.parentRefs is required when gatewayApi.enabled" .Values.gatewayApi.parentRefs) | nindent 4 }}
+  hostnames:
+    {{- toYaml (.Values.gatewayApi.hostnames | default (list (required "gatewayApi.hostnames or ingress.host is required" .Values.ingress.host))) | nindent 4 }}
+  rules:
+    - matches:
+        - path: { type: PathPrefix, value: / }
+      backendRefs:
+        - name: web
+          port: 80
+{{- end }}

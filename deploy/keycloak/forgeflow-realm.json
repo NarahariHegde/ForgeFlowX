@@ -1,0 +1,149 @@
+{
+  "realm": "forgeflow",
+  "enabled": true,
+  "accessTokenLifespan": 900,
+  "roles": {
+    "realm": [
+      {
+        "name": "maintenance-planner",
+        "description": "Approves recommendations and plans work orders"
+      },
+      {
+        "name": "technician",
+        "description": "Carries out work orders"
+      },
+      {
+        "name": "asset-admin",
+        "description": "Maintains machine master data"
+      },
+      {
+        "name": "storekeeper",
+        "description": "Keeps the spare parts store: receives, counts and adjusts stock"
+      }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "forgeflow-web",
+      "description": "The browser application: authorization code flow with PKCE, no client secret",
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": [
+        "http://localhost:3000/*"
+      ],
+      "webOrigins": [
+        "http://localhost:3000"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "http://localhost:3000/*"
+      }
+    },
+    {
+      "clientId": "forgeflow-cli",
+      "description": "Local development only: lets a person fetch a token with the password grant",
+      "publicClient": true,
+      "directAccessGrantsEnabled": true,
+      "standardFlowEnabled": false
+    },
+    {
+      "clientId": "maintenance-service",
+      "description": "Service account of maintenance-service for calls to other services",
+      "publicClient": false,
+      "secret": "maintenance-service-local-secret",
+      "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false
+    }
+  ],
+  "users": [
+    {
+      "username": "planner",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Pat",
+      "lastName": "Planner",
+      "email": "planner@forgeflow.local",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "planner-local",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "maintenance-planner"
+      ]
+    },
+    {
+      "username": "tech",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Toni",
+      "lastName": "Technician",
+      "email": "tech@forgeflow.local",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "tech-local",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "technician"
+      ]
+    },
+    {
+      "username": "admin",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Alex",
+      "lastName": "Admin",
+      "email": "admin@forgeflow.local",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "admin-local",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "asset-admin"
+      ]
+    },
+    {
+      "username": "store",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Sam",
+      "lastName": "Storekeeper",
+      "email": "store@forgeflow.local",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "store-local",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "storekeeper"
+      ]
+    },
+    {
+      "username": "viewer",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Vic",
+      "lastName": "Viewer",
+      "email": "viewer@forgeflow.local",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "viewer-local",
+          "temporary": false
+        }
+      ]
+    }
+  ]
+}

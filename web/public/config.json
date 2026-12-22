@@ -1,0 +1,4 @@
+{
+  "oidc_authority": "http://localhost:8088/realms/forgeflow",
+  "oidc_client_id": "forgeflow-web"
+}

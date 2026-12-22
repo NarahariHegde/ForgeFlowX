@@ -1,0 +1,10 @@
+apiVersion: v2
+name: forgeflow
+description: >-
+  ForgeFlow X application workloads: web/edge gateway, six JVM services, model API, stream scorer and model training.
+  Kafka, PostgreSQL and the identity provider are platform dependencies and are not installed by this chart
+  (Kafka topics and users can be declared for the Strimzi operator).
+type: application
+version: 0.3.0
+appVersion: "0.3.0"
+kubeVersion: ">=1.29.0-0"

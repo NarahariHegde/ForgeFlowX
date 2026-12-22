@@ -1,0 +1,53 @@
+spring:
+  application:
+    name: notification-service
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:55432/notification}
+    username: ${DB_USER:notification}
+    password: ${DB_PASSWORD:}
+  mail:
+    host: ${SMTP_HOST:localhost}
+    port: ${SMTP_PORT:1025}
+    properties:
+      mail.smtp.connectiontimeout: 2000
+      mail.smtp.timeout: 5000
+      mail.smtp.writetimeout: 5000
+      mail.smtp.starttls.enable: ${SMTP_STARTTLS:false}
+
+server:
+  port: 8083
+
+management:
+  health:
+    # Mail is an optional channel: an unreachable SMTP server must not take the service out of rotation.
+    mail:
+      enabled: false
+
+notification:
+  topics:
+    recommendations: forgeflow.maintenance.recommendations.v1
+    work-orders: forgeflow.maintenance.work-orders.v1
+    assets: forgeflow.assets.machines.v1
+    parts: forgeflow.inventory.parts.v1
+  decision-overdue-after: ${DECISION_OVERDUE_AFTER:4h}
+  check-interval: ${NOTIFY_CHECK_INTERVAL:5m}
+  retention: ${NOTIFY_RETENTION:90d}
+  delivery:
+    email:
+      enabled: ${NOTIFY_EMAIL_ENABLED:false}
+      from: ${NOTIFY_EMAIL_FROM:forgeflow@localhost}
+    max-attempts: ${NOTIFY_MAX_ATTEMPTS:6}
+    initial-backoff: ${NOTIFY_INITIAL_BACKOFF:30s}
+    dispatch-interval: ${NOTIFY_DISPATCH_INTERVAL:10s}
+    # Webhooks and e-mail recipients are lists and maps, set them with the standard binding, e.g.
+    #   NOTIFICATION_DELIVERY_WEBHOOKS_0_NAME=ops-chat
+    #   NOTIFICATION_DELIVERY_WEBHOOKS_0_URL=https://hooks.example.com/services/...
+    #   NOTIFICATION_DELIVERY_WEBHOOKS_0_ROLES_0=maintenance-planner
+    # or in YAML:
+    # webhooks:
+    #   - name: ops-chat
+    #     url: https://hooks.example.com/services/...
+    #     roles: [maintenance-planner, storekeeper]
+    # email:
+    #   recipients:
+    #     "[maintenance-planner]": [planning@example.com]

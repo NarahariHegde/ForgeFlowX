@@ -1,0 +1,49 @@
+ForgeFlow X {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
+{{- if .Values.ingress.enabled }}
+
+  Application:  https://{{ .Values.ingress.host }}
+{{- end }}
+
+Before it does anything useful:
+
+1. These Secrets must exist in the namespace (the chart only references them):
+{{- range $name, $svc := .Values.services }}
+     {{ $svc.db.passwordSecret.name }} (key: {{ $svc.db.passwordSecret.key }})
+{{- if $svc.oidcClientSecret }}
+     {{ $svc.oidcClientSecret.name }} (key: {{ $svc.oidcClientSecret.key }})
+{{- end }}
+{{- if hasPrefix "SASL_" $.Values.kafka.security.protocol }}
+     {{ $svc.kafka.passwordSecret.name }} (key: {{ $svc.kafka.passwordSecret.key }}), Kafka user forgeflow-{{ $name }}
+{{- end }}
+{{- range $env, $ref := ($svc.secretEnv | default dict) }}
+     {{ $ref.name }} (key: {{ $ref.key }})
+{{- end }}
+{{- end }}
+{{- if hasPrefix "SASL_" .Values.kafka.security.protocol }}
+     {{ .Values.intel.scorer.kafka.passwordSecret.name }} (key: {{ .Values.intel.scorer.kafka.passwordSecret.key }}), Kafka user forgeflow-scorer
+{{- end }}
+{{- if .Values.kafka.security.caSecret.name }}
+     {{ .Values.kafka.security.caSecret.name }} (key: {{ .Values.kafka.security.caSecret.key }}), the Kafka cluster CA
+{{- end }}
+
+2. Kafka: {{ if .Values.kafka.strimzi.enabled }}topics and users are managed by Strimzi in namespace {{ .Values.kafka.strimzi.namespace | default .Release.Namespace }}.{{ else }}create the topics in kafka.topics (plus a .dlq. topic for every consumed one) and one
+   user per workload with the ACLs shown by `helm template --set kafka.strimzi.enabled=true,kafka.strimzi.cluster=x`.{{ end }}
+
+3. The identity provider needs the realm roles maintenance-planner, technician, asset-admin and storekeeper,
+   the public client "{{ .Values.oidc.webClientId }}" and the confidential client "maintenance-service".
+
+4. A model has to be trained and promoted by a person; until then model-api reports "not ready"
+   and the scorer publishes nothing.
+{{- if .Values.intel.training.enabled }}
+
+     kubectl -n {{ .Release.Namespace }} create job --from=cronjob/model-training train-$(date +%Y%m%d%H%M)
+     kubectl -n {{ .Release.Namespace }} logs -f job/train-<that suffix>
+{{- end }}
+
+   Review the candidate (status), then promote it as yourself; this pod mounts the registry read-write:
+
+     kubectl -n {{ .Release.Namespace }} run model-admin --rm -it --restart=Never \
+       --image={{ include "forgeflow.image" (dict "root" . "image" .Values.intel.image) }} \
+       --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"fsGroup":10001},"containers":[{"name":"model-admin","image":"{{ include "forgeflow.image" (dict "root" . "image" .Values.intel.image) }}","stdin":true,"tty":true,"args":["status"],"env":[{"name":"MODEL_REGISTRY_DIR","value":"/models"}],"volumeMounts":[{"name":"models","mountPath":"/models"}]}],"volumes":[{"name":"models","persistentVolumeClaim":{"claimName":"{{ .Values.intel.modelRegistry.existingClaim | default "forgeflow-models" }}"}}]}}'
+
+   Replace ["status"] with ["promote","--approver","<you>","--reason","<why>"] to promote.

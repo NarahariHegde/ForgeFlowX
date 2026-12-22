@@ -1,0 +1,160 @@
+{{- range $name, $svc := .Values.services }}
+{{- $ctx := dict "root" $ "name" $name }}
+---
+{{ include "forgeflow.serviceAccount" $ctx }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "forgeflow.labels" $ | nindent 4 }}
+    {{- include "forgeflow.selector" $ctx | nindent 4 }}
+spec:
+  {{- if not $.Values.jvm.autoscaling.enabled }}
+  replicas: {{ $svc.replicas }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "forgeflow.selector" $ctx | nindent 6 }}
+  strategy:
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  template:
+    metadata:
+      labels:
+        {{- include "forgeflow.labels" $ | nindent 8 }}
+        {{- include "forgeflow.selector" $ctx | nindent 8 }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /actuator/prometheus
+        prometheus.io/port: {{ $svc.port | quote }}
+        {{- with $.Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: forgeflow-{{ $name }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 40   # longer than the 20s graceful-shutdown phase of the service
+      securityContext:
+        {{- include "forgeflow.podSecurityContext" $ | nindent 8 }}
+      {{- include "forgeflow.scheduling" $ | nindent 6 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "forgeflow.selector" $ctx | nindent 14 }}
+      containers:
+        - name: app
+          image: {{ include "forgeflow.image" (dict "root" $ "image" $svc.image) }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ $svc.port }}
+          env:
+            {{- include "forgeflow.kafkaEnv" (dict "root" $ "name" $name "kafka" $svc.kafka) | nindent 12 }}
+            - name: DB_URL
+              value: {{ required (printf "services.%s.db.url is required" $name) $svc.db.url | quote }}
+            - name: DB_USER
+              value: {{ $svc.db.username | quote }}
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ $svc.db.passwordSecret.name }}, key: {{ $svc.db.passwordSecret.key }} }
+            - name: OIDC_ISSUER_URI
+              value: {{ $.Values.oidc.issuerUri | quote }}
+            - name: OIDC_JWK_SET_URI
+              value: {{ include "forgeflow.jwkSetUri" $ | quote }}
+            {{- if $svc.oidcClientSecret }}
+            - name: OIDC_TOKEN_URI
+              value: {{ include "forgeflow.tokenUri" $ | quote }}
+            - name: OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef: { name: {{ $svc.oidcClientSecret.name }}, key: {{ $svc.oidcClientSecret.key }} }
+            {{- end }}
+            {{- if has "asset-registry" ($svc.calls | default list) }}
+            - name: ASSET_REGISTRY_URL
+              value: "http://asset-registry:{{ index $.Values.services "asset-registry" "port" }}"
+            {{- end }}
+            - name: OTLP_TRACES_ENDPOINT
+              value: {{ $.Values.tracing.otlpEndpoint | quote }}
+            - name: TRACE_SAMPLING_PROBABILITY
+              value: {{ $.Values.tracing.samplingProbability | quote }}
+            - name: LOG_FORMAT
+              value: ecs
+            {{- range $key, $value := $svc.env }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- range $key, $ref := ($svc.secretEnv | default dict) }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef: { name: {{ $ref.name }}, key: {{ $ref.key }} }
+            {{- end }}
+          startupProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 5
+            failureThreshold: 36          # up to 3 minutes for start-up and schema migration
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: http }
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: http }
+            periodSeconds: 5
+          resources:
+            {{- toYaml $.Values.jvm.resources | nindent 12 }}
+          securityContext:
+            {{- include "forgeflow.containerSecurityContext" $ | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            {{- include "forgeflow.kafkaCaMount" $ | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- include "forgeflow.kafkaCaVolume" $ | nindent 8 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "forgeflow.labels" $ | nindent 4 }}
+    {{- include "forgeflow.selector" (dict "root" $ "name" $name) | nindent 4 }}
+spec:
+  selector:
+    {{- include "forgeflow.selector" $ctx | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $svc.port }}
+      targetPort: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "forgeflow.labels" $ | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "forgeflow.selector" $ctx | nindent 6 }}
+{{- if $.Values.jvm.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "forgeflow.labels" $ | nindent 4 }}
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: {{ $name }} }
+  minReplicas: {{ $svc.replicas }}
+  maxReplicas: {{ $.Values.jvm.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: {{ $.Values.jvm.autoscaling.targetCPUUtilizationPercentage }} }
+{{- end }}
+{{- end }}

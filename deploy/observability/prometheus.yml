@@ -1,0 +1,16 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  - job_name: jvm-services
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["asset-registry:8081", "machine-health:8080", "maintenance:8082", "notification:8083", "reliability:8084", "inventory:8085"]
+  - job_name: model-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["model-api:8000"]

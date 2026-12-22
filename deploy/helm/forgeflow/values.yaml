@@ -1,0 +1,283 @@
+# Values without a default are required; `helm install` fails with a message naming what is missing.
+# How the workloads talk to each other in production is described in docs/architecture.md.
+
+image:
+  registry: ""          # required, e.g. ghcr.io/your-org
+  tag: ""               # defaults to the chart's appVersion; CI deploys the commit SHA
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+clusterDomain: cluster.local   # the cluster's DNS domain; the gateway addresses services by full name
+
+# ---- Platform dependencies (not installed by this chart) --------------------------------------
+kafka:
+  bootstrapServers: ""  # required, e.g. forgeflow-kafka-bootstrap.kafka.svc:9093
+  # Production: SASL_SSL, so every connection is encrypted and every workload signs in as its own
+  # Kafka user (see `kafka` under each workload) and is limited by ACLs to the topics it needs.
+  security:
+    protocol: SASL_SSL          # PLAINTEXT | SSL | SASL_PLAINTEXT | SASL_SSL
+    saslMechanism: SCRAM-SHA-512
+    # Secret holding the CA certificate (PEM) that signed the broker certificates. With Strimzi:
+    # copy <cluster>-cluster-ca-cert (key ca.crt) into this namespace. Empty = the image's trust store.
+    caSecret: { name: "", key: ca.crt }
+  # Optional: let the Strimzi operator create the topics and one SCRAM user with ACLs per workload.
+  # The KafkaTopic/KafkaUser resources go to `namespace`, which the Strimzi operators must watch;
+  # copy each generated user Secret into this namespace (or use a secret replicator).
+  strimzi:
+    enabled: false
+    cluster: ""          # required when enabled: the Kafka resource name
+    namespace: ""        # defaults to the release namespace
+    replicas: 3
+    minInsyncReplicas: 2
+  # Every topic of the platform. Everything is keyed by machine_id (parts: part_number), so per-key order holds.
+  topics:
+    forgeflow.telemetry.machine-readings.v1:  { partitions: 6, retentionHours: 168 }
+    forgeflow.predictions.machine-anomaly.v1: { partitions: 6, retentionHours: 168 }
+    forgeflow.maintenance.recommendations.v1: { partitions: 3, retentionHours: 720 }
+    forgeflow.maintenance.work-orders.v1:     { partitions: 3, retentionHours: 720 }
+    forgeflow.assets.machines.v1:             { partitions: 3, retentionHours: 720 }
+    forgeflow.inventory.parts.v1:             { partitions: 3, retentionHours: 720 }
+  # Every consumed topic also has a dead-letter topic (<name>.dlq.v1) with this retention.
+  deadLetterRetentionHours: 336
+
+oidc:
+  issuerUri: ""         # required: the issuer exactly as it appears in tokens (public URL)
+  jwkSetUri: ""         # optional: in-cluster URL of the key set; derived from issuerUri when empty
+  tokenUri: ""          # optional: in-cluster token endpoint; derived from issuerUri when empty
+  webClientId: forgeflow-web
+
+tracing:
+  otlpEndpoint: ""      # e.g. http://otel-collector.observability.svc:4318/v1/traces; empty disables export
+  samplingProbability: "0.1"
+
+# ---- JVM services ------------------------------------------------------------------------------
+# Each service has its own database, its own database credential and its own Kafka user. Passwords are
+# read from existing Secrets (create them with your secret manager); they are never values here.
+#   kafka.produces / kafka.consumes  topics the service writes and reads (drives the Kafka ACLs)
+#   calls                            other services of this release it calls over HTTP (drives NetworkPolicy)
+#   egress                           extra NetworkPolicy egress rules, e.g. to a mail relay
+services:
+  asset-registry:
+    image: forgeflow-asset-registry
+    port: 8081
+    replicas: 2
+    db:
+      url: ""           # required, e.g. jdbc:postgresql://postgres.db.svc:5432/asset_registry
+      username: asset_registry
+      passwordSecret: { name: forgeflow-asset-registry-db, key: password }
+    kafka:
+      group: asset-registry-service
+      passwordSecret: { name: forgeflow-asset-registry-kafka, key: password }
+      consumes: [forgeflow.predictions.machine-anomaly.v1]
+      produces: [forgeflow.assets.machines.v1]
+    calls: []
+    egress: []
+    env: {}
+  machine-health:
+    image: forgeflow-machine-health
+    port: 8080
+    replicas: 2
+    db:
+      url: ""           # required
+      username: machine_health
+      passwordSecret: { name: forgeflow-machine-health-db, key: password }
+    kafka:
+      group: machine-health-service
+      passwordSecret: { name: forgeflow-machine-health-kafka, key: password }
+      consumes: [forgeflow.predictions.machine-anomaly.v1, forgeflow.telemetry.machine-readings.v1]
+      produces: [forgeflow.maintenance.recommendations.v1]
+    calls: []
+    egress: []
+    env: {}
+  maintenance:
+    image: forgeflow-maintenance
+    port: 8082
+    replicas: 2
+    db:
+      url: ""           # required
+      username: maintenance
+      passwordSecret: { name: forgeflow-maintenance-db, key: password }
+    # OAuth2 client secret of the service account used for calls to asset-registry (client credentials).
+    oidcClientSecret: { name: forgeflow-maintenance-oidc, key: client-secret }
+    kafka:
+      group: maintenance-service
+      passwordSecret: { name: forgeflow-maintenance-kafka, key: password }
+      consumes: [forgeflow.maintenance.recommendations.v1]
+      produces: [forgeflow.maintenance.work-orders.v1]
+    calls: [asset-registry]
+    egress: []
+    env: {}
+  notification:
+    image: forgeflow-notification
+    port: 8083
+    replicas: 2
+    db:
+      url: ""           # required
+      username: notification
+      passwordSecret: { name: forgeflow-notification-db, key: password }
+    kafka:
+      group: notification-service
+      passwordSecret: { name: forgeflow-notification-kafka, key: password }
+      consumes:
+        - forgeflow.maintenance.recommendations.v1
+        - forgeflow.maintenance.work-orders.v1
+        - forgeflow.assets.machines.v1
+        - forgeflow.inventory.parts.v1
+      produces: []
+    calls: []
+    # Mail relay and chat webhooks are outside the cluster: allow exactly those destinations, e.g.
+    #   - to: [{ ipBlock: { cidr: 10.20.0.25/32 } }]
+    #     ports: [{ port: 587, protocol: TCP }]
+    egress: []
+    # Environment variables read from Secrets: NAME: { name: <secret>, key: <key> }, e.g.
+    #   SPRING_MAIL_USERNAME: { name: forgeflow-smtp, key: username }
+    #   SPRING_MAIL_PASSWORD: { name: forgeflow-smtp, key: password }
+    #   NOTIFICATION_DELIVERY_WEBHOOKS_0_URL: { name: forgeflow-chat-webhook, key: url }   # the URL is a secret
+    secretEnv: {}
+    # Delivery settings, e.g.
+    #   SMTP_HOST: smtp.example.com, SMTP_PORT: "587", SMTP_STARTTLS: "true"
+    #   NOTIFY_EMAIL_ENABLED: "true", NOTIFY_EMAIL_FROM: forgeflow@example.com
+    #   NOTIFICATION_DELIVERY_WEBHOOKS_0_NAME: maintenance-chat, NOTIFICATION_DELIVERY_WEBHOOKS_0_ROLES_0: maintenance-planner
+    #   SPRING_APPLICATION_JSON: '{"notification":{"delivery":{"email":{"recipients":{"maintenance-planner":["planners@example.com"]}}}}}'
+    env: {}
+  reliability:
+    image: forgeflow-reliability
+    port: 8084
+    replicas: 2
+    db:
+      url: ""           # required
+      username: reliability
+      passwordSecret: { name: forgeflow-reliability-db, key: password }
+    kafka:
+      group: reliability-service
+      passwordSecret: { name: forgeflow-reliability-kafka, key: password }
+      consumes: [forgeflow.maintenance.recommendations.v1, forgeflow.maintenance.work-orders.v1]
+      produces: []
+    calls: []
+    egress: []
+    env: {}
+  inventory:
+    image: forgeflow-inventory
+    port: 8085
+    replicas: 2
+    db:
+      url: ""           # required
+      username: inventory
+      passwordSecret: { name: forgeflow-inventory-db, key: password }
+    kafka:
+      group: inventory-service
+      passwordSecret: { name: forgeflow-inventory-kafka, key: password }
+      consumes: [forgeflow.maintenance.work-orders.v1]
+      produces: [forgeflow.inventory.parts.v1]
+    calls: []
+    egress: []
+    env: {}
+
+jvm:
+  resources:
+    requests: { cpu: 250m, memory: 512Mi }
+    limits: { memory: 768Mi }
+  autoscaling:
+    enabled: false
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 70
+
+# ---- Web application + edge gateway -------------------------------------------------------------
+web:
+  image: forgeflow-web
+  replicas: 2
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { memory: 128Mi }
+
+# North-south traffic: browser --HTTPS--> ingress controller --> web (edge gateway) --> services.
+ingress:
+  enabled: true
+  className: ""
+  host: ""              # required when enabled, e.g. forgeflow.example.com
+  tlsSecretName: ""     # required when enabled: TLS is not optional for an app that carries tokens
+  # With cert-manager installed, name a (Cluster)Issuer and the certificate is requested and renewed for you.
+  certManager:
+    clusterIssuer: ""   # e.g. letsencrypt-prod
+  # Defaults for ingress-nginx; set to false for another controller and use `annotations` instead.
+  nginxDefaults: true
+  annotations: {}
+
+# Alternative to Ingress: a Gateway API HTTPRoute attached to an existing Gateway (TLS ends at the Gateway).
+gatewayApi:
+  enabled: false
+  parentRefs: []        # e.g. [{ name: public-gateway, namespace: gateway-system, sectionName: https }]
+  hostnames: []         # defaults to [ingress.host]
+
+# ---- Intelligence plane --------------------------------------------------------------------------
+intel:
+  image: forgeflow-intel
+  # The model registry is a shared file volume. model-api and scorer read it; training jobs write it.
+  # With pods on more than one node this needs a ReadWriteMany storage class.
+  modelRegistry:
+    existingClaim: ""
+    storageClassName: ""
+    accessMode: ReadWriteOnce
+    size: 1Gi
+  modelApi:
+    replicas: 1
+    resources:
+      requests: { cpu: 100m, memory: 256Mi }
+      limits: { memory: 512Mi }
+  # Exactly one scorer: its per-machine windows and learned baselines live in the process.
+  scorer:
+    kafka:
+      group: forgeflow-anomaly-scorer
+      passwordSecret: { name: forgeflow-scorer-kafka, key: password }
+      consumes: [forgeflow.telemetry.machine-readings.v1]
+      produces: [forgeflow.predictions.machine-anomaly.v1]
+    resources:
+      requests: { cpu: 250m, memory: 384Mi }
+      limits: { memory: 768Mi }
+  # Training writes a *candidate*; a person still promotes it (see NOTES). The CronJob is suspended by
+  # default, so it only runs when started: kubectl create job --from=cronjob/model-training train-<date>
+  training:
+    enabled: true
+    schedule: "0 3 * * 0"
+    suspend: true
+    args: [train]
+    resources:
+      requests: { cpu: "1", memory: 1Gi }
+      limits: { memory: 2Gi }
+
+# ---- Cluster policy --------------------------------------------------------------------------------
+networkPolicy:
+  enabled: true
+  # Inbound: only the ingress controller may reach the gateway; only monitoring may scrape.
+  ingressControllerNamespace: ingress-nginx
+  monitoringNamespace: monitoring
+  # Extra namespaces allowed to reach model-api (e.g. a team that scores from notebooks).
+  modelApiClientNamespaces: []
+  # Outbound destinations, as NetworkPolicy peers + ports. Adjust them to where these run in your cluster.
+  egress:
+    kafka:
+      to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kafka } } }]
+      ports: [{ port: 9093, protocol: TCP }]
+    database:
+      to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: db } } }]
+      ports: [{ port: 5432, protocol: TCP }]
+    identityProvider:
+      to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: identity } } }]
+      ports: [{ port: 8080, protocol: TCP }, { port: 8443, protocol: TCP }]
+    telemetry:
+      to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: observability } } }]
+      ports: [{ port: 4318, protocol: TCP }]
+
+# ---- Monitoring (Prometheus Operator) ------------------------------------------------------------
+monitoring:
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    labels: {}          # e.g. { release: kube-prometheus-stack }
+  prometheusRule:
+    enabled: false
+    labels: {}
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []

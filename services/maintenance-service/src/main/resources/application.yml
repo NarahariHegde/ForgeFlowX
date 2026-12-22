@@ -1,0 +1,32 @@
+spring:
+  application:
+    name: maintenance-service
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:55432/maintenance}
+    username: ${DB_USER:maintenance}
+    password: ${DB_PASSWORD:}
+  security:
+    oauth2:
+      client:
+        registration:
+          # Service account used for calls to the asset registry (client credentials grant).
+          asset-registry:
+            provider: forgeflow
+            client-id: ${OIDC_CLIENT_ID:maintenance-service}
+            client-secret: ${OIDC_CLIENT_SECRET:}
+            authorization-grant-type: client_credentials
+        provider:
+          forgeflow:
+            token-uri: ${OIDC_TOKEN_URI:http://localhost:8088/realms/forgeflow/protocol/openid-connect/token}
+
+server:
+  port: 8082
+
+maintenance:
+  topics:
+    recommendations: forgeflow.maintenance.recommendations.v1
+    work-orders: forgeflow.maintenance.work-orders.v1
+  asset-registry:
+    base-url: ${ASSET_REGISTRY_URL:http://localhost:8081}
+    connect-timeout: 1s
+    read-timeout: 2s

@@ -1,0 +1,376 @@
+# ForgeFlow X, local stack.
+#   infrastructure  Kafka (KRaft), PostgreSQL (one database per service), Keycloak (identity provider)
+#   intelligence    model-api, scorer (Python)
+#   services        asset-registry, machine-health, maintenance, notification, reliability, inventory (Java)
+#   edge            web: the browser application and the API gateway in front of the services
+#   observability   Prometheus (metrics, alert rules), Grafana (dashboard), Jaeger (traces)
+#   mail            Mailpit catches every e-mail notification at http://localhost:8025
+#
+# Every port is published on 127.0.0.1 only. The credentials below are local development
+# defaults; override them through the environment and never reuse them anywhere else.
+name: forgeflow
+
+x-intel: &intel
+  build:
+    context: ./intelligence
+    target: runtime
+  image: forgeflow-intel:local
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  environment:
+    KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    MODEL_REGISTRY_DIR: /models
+  volumes:
+    - models:/models
+
+x-jvm-environment: &jvm-environment
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+  DB_PASSWORD: ${SERVICE_DB_PASSWORD:-forgeflow-local}
+  # Tokens carry the public issuer name; keys are fetched over the internal network.
+  OIDC_ISSUER_URI: http://localhost:8088/realms/forgeflow
+  OIDC_JWK_SET_URI: http://keycloak:8080/realms/forgeflow/protocol/openid-connect/certs
+  LOG_FORMAT: ecs
+  OTLP_TRACES_ENDPOINT: http://jaeger:4318/v1/traces
+  TRACE_SAMPLING_PROBABILITY: "1.0"   # every request, because this is a development stack
+
+x-jvm-service: &jvm-service
+  restart: unless-stopped
+  # Same hardening as in Kubernetes: read-only root filesystem, no capabilities, no privilege escalation.
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  depends_on:
+    kafka-init:
+      condition: service_completed_successfully
+    postgres:
+      condition: service_healthy
+    keycloak:
+      condition: service_healthy
+
+services:
+  kafka:
+    image: apache/kafka:3.9.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,HOST://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,HOST:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    ports:
+      - "127.0.0.1:29092:29092"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+
+  # Topics are created explicitly: partition counts are part of the design (everything is keyed by machine_id).
+  kafka-init:
+    image: apache/kafka:3.9.1
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        create() { /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic "$$1" --partitions "$$2" --replication-factor 1; }
+        create forgeflow.telemetry.machine-readings.v1 3
+        create forgeflow.telemetry.machine-readings.dlq.v1 1
+        create forgeflow.predictions.machine-anomaly.v1 3
+        create forgeflow.predictions.machine-anomaly.dlq.v1 1
+        create forgeflow.maintenance.recommendations.v1 3
+        create forgeflow.maintenance.recommendations.dlq.v1 1
+        create forgeflow.maintenance.work-orders.v1 3
+        create forgeflow.maintenance.work-orders.dlq.v1 1
+        create forgeflow.assets.machines.v1 3
+        create forgeflow.assets.machines.dlq.v1 1
+        create forgeflow.inventory.parts.v1 3
+        create forgeflow.inventory.parts.dlq.v1 1
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-forgeflow-local-admin}
+      SERVICE_DB_PASSWORD: ${SERVICE_DB_PASSWORD:-forgeflow-local}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./deploy/postgres/init-databases.sh:/docker-entrypoint-initdb.d/10-init-databases.sh:ro
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-55432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d maintenance"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Identity provider. `start-dev` with an imported realm is for local use only.
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.4
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-forgeflow-local-admin}
+      # One issuer name for every token, whether it was requested from the host or from a container.
+      KC_HOSTNAME: http://localhost:8088
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HEALTH_ENABLED: "true"
+    volumes:
+      - ./deploy/keycloak/forgeflow-realm.json:/opt/keycloak/data/import/forgeflow-realm.json:ro
+    ports:
+      - "127.0.0.1:8088:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '\"status\": \"UP\"' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  # Serves the promoted model over HTTP; reports "not ready" until a model has been promoted.
+  model-api:
+    <<: *intel
+    command: ["serve"]
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # Telemetry -> windows -> anomaly predictions.
+  scorer:
+    <<: *intel
+    command: ["score-stream"]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # System of record for machines.
+  asset-registry:
+    <<: *jvm-service
+    build:
+      context: ./services
+      args: { SERVICE: asset-registry-service }
+    image: forgeflow-asset-registry:local
+    environment:
+      <<: *jvm-environment
+      DB_URL: jdbc:postgresql://postgres:5432/asset_registry
+    ports:
+      - "127.0.0.1:8081:8081"
+    healthcheck:   # readiness = the service is up and its database is reachable
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8081 && printf 'GET /actuator/health/readiness HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '\"status\":\"UP\"' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  # Predictions -> machine health -> recommendations awaiting a human decision.
+  machine-health:
+    <<: *jvm-service
+    build:
+      context: ./services
+      args: { SERVICE: machine-health-service }
+    image: forgeflow-machine-health:local
+    environment:
+      <<: *jvm-environment
+      DB_URL: jdbc:postgresql://postgres:5432/machine_health
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:   # readiness = the service is up and its database is reachable
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /actuator/health/readiness HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '\"status\":\"UP\"' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  # Approved recommendations -> work orders.
+  maintenance:
+    <<: *jvm-service
+    build:
+      context: ./services
+      args: { SERVICE: maintenance-service }
+    image: forgeflow-maintenance:local
+    environment:
+      <<: *jvm-environment
+      DB_URL: jdbc:postgresql://postgres:5432/maintenance
+      ASSET_REGISTRY_URL: http://asset-registry:8081
+      OIDC_TOKEN_URI: http://keycloak:8080/realms/forgeflow/protocol/openid-connect/token
+      OIDC_CLIENT_SECRET: ${MAINTENANCE_CLIENT_SECRET:-maintenance-service-local-secret}
+    ports:
+      - "127.0.0.1:8082:8082"
+    healthcheck:   # readiness = the service is up and its database is reachable
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8082 && printf 'GET /actuator/health/readiness HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '\"status\":\"UP\"' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  # Turns domain events into in-app notifications, e-mails and webhook calls.
+  notification:
+    <<: *jvm-service
+    build:
+      context: ./services
+      args: { SERVICE: notification-service }
+    image: forgeflow-notification:local
+    environment:
+      <<: *jvm-environment
+      DB_URL: jdbc:postgresql://postgres:5432/notification
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      NOTIFY_EMAIL_ENABLED: "true"
+      NOTIFY_EMAIL_FROM: forgeflow@forgeflow.local
+      # Who gets e-mail, by role (or by username for notifications addressed to one person).
+      SPRING_APPLICATION_JSON: >-
+        {"notification":{"delivery":{"email":{"recipients":{
+          "maintenance-planner":["planner@forgeflow.local"],
+          "asset-admin":["admin@forgeflow.local"],
+          "storekeeper":["store@forgeflow.local"],
+          "tech":["tech@forgeflow.local"]}}}}}
+    ports:
+      - "127.0.0.1:8083:8083"
+    healthcheck:   # readiness = the service is up and its database is reachable
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8083 && printf 'GET /actuator/health/readiness HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '\"status\":\"UP\"' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  # Maintenance KPIs (time to decision, time to repair, on-time rate) from the event stream.
+  reliability:
+    <<: *jvm-service
+    build:
+      context: ./services
+      args: { SERVICE: reliability-service }
+    image: forgeflow-reliability:local
+    environment:
+      <<: *jvm-environment
+      DB_URL: jdbc:postgresql://postgres:5432/reliability
+    ports:
+      - "127.0.0.1:8084:8084"
+    healthcheck:   # readiness = the service is up and its database is reachable
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8084 && printf 'GET /actuator/health/readiness HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '\"status\":\"UP\"' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  # Spare parts store: stock, reservations against work orders, low-stock events.
+  inventory:
+    <<: *jvm-service
+    build:
+      context: ./services
+      args: { SERVICE: inventory-service }
+    image: forgeflow-inventory:local
+    environment:
+      <<: *jvm-environment
+      DB_URL: jdbc:postgresql://postgres:5432/inventory
+    ports:
+      - "127.0.0.1:8085:8085"
+    healthcheck:   # readiness = the service is up and its database is reachable
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8085 && printf 'GET /actuator/health/readiness HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '\"status\":\"UP\"' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  # Catches outgoing e-mail so nothing leaves the machine.
+  mailpit:
+    image: axllent/mailpit:v1.27
+    ports:
+      - "127.0.0.1:8025:8025"
+
+  # Browser application + edge gateway: the single public entry point.
+  web:
+    build: ./web
+    image: forgeflow-web:local
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp", "/etc/nginx/conf.d:uid=101,gid=101"]   # the config is rendered from the template at start-up
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      OIDC_AUTHORITY: http://localhost:8088/realms/forgeflow
+      OIDC_ORIGIN: http://localhost:8088
+      OIDC_CLIENT_ID: forgeflow-web
+      MACHINE_HEALTH_UPSTREAM: machine-health:8080
+      ASSET_REGISTRY_UPSTREAM: asset-registry:8081
+      MAINTENANCE_UPSTREAM: maintenance:8082
+      NOTIFICATION_UPSTREAM: notification:8083
+      RELIABILITY_UPSTREAM: reliability:8084
+      INVENTORY_UPSTREAM: inventory:8085
+    ports:
+      - "127.0.0.1:3000:8080"
+    depends_on:
+      asset-registry: { condition: service_healthy }
+      machine-health: { condition: service_healthy }
+      maintenance: { condition: service_healthy }
+      notification: { condition: service_healthy }
+      reliability: { condition: service_healthy }
+      inventory: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    volumes:
+      - ./deploy/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/helm/forgeflow/files/alerts.yml:/etc/prometheus/alerts.yml:ro   # the rules the chart installs
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-forgeflow-local-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3001:3000"
+    depends_on: [prometheus]
+
+  # Receives traces over OTLP (4318) and shows them at http://localhost:16686. In-memory storage.
+  jaeger:
+    image: jaegertracing/jaeger:2.10.0
+    ports:
+      - "127.0.0.1:16686:16686"
+
+  # One-shot jobs: `docker compose run --rm intel train|promote|rollback|status ...`
+  intel:
+    <<: *intel
+    profiles: ["tools"]
+
+  # Replays an unseen simulated fleet into Kafka: `docker compose --profile demo up simulator`
+  simulator:
+    <<: *intel
+    profiles: ["demo"]
+    command: ["simulate", "--machines", "6", "--days", "10"]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+
+volumes:
+  kafka-data:
+  postgres-data:
+  prometheus-data:
+  models:

@@ -1,0 +1,26 @@
+spring:
+  application:
+    name: machine-health-service
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:55432/machine_health}
+    username: ${DB_USER:machine_health}
+    password: ${DB_PASSWORD:}
+
+server:
+  port: 8080
+
+machine-health:
+  # A prediction is trusted until telemetry has moved this far past its window (event time).
+  max-prediction-age: 90m
+  # Scored windows are kept this long (wall-clock time) for each machine's score trend.
+  prediction-history-retention: 30d
+  # Static engineering limits for the rule-based fallback (not the physical sensor range).
+  limits:
+    "[vibration_rms_mm_s]": { max: 6.0 }
+    "[bearing_temp_c]": { max: 90.0 }
+    "[motor_current_a]": { max: 45.0 }
+    "[hydraulic_pressure_bar]": { min: 115.0, max: 200.0 }
+  topics:
+    predictions: forgeflow.predictions.machine-anomaly.v1
+    telemetry: forgeflow.telemetry.machine-readings.v1
+    recommendations: forgeflow.maintenance.recommendations.v1

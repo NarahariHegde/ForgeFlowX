@@ -1,0 +1,66 @@
+# Example values: used by CI to render and validate the chart, and as a starting point for a real environment.
+image:
+  registry: ghcr.io/example-org
+  tag: "0.2.0"
+
+kafka:
+  bootstrapServers: forgeflow-kafka-bootstrap.kafka.svc:9093
+  security:
+    protocol: SASL_SSL
+    caSecret: { name: forgeflow-kafka-ca, key: ca.crt }
+  strimzi:
+    enabled: true
+    cluster: forgeflow
+    namespace: kafka
+
+oidc:
+  issuerUri: https://id.example.com/realms/forgeflow
+  jwkSetUri: http://keycloak.identity.svc:8080/realms/forgeflow/protocol/openid-connect/certs
+  tokenUri: http://keycloak.identity.svc:8080/realms/forgeflow/protocol/openid-connect/token
+
+tracing:
+  otlpEndpoint: http://otel-collector.observability.svc:4318/v1/traces
+
+services:
+  asset-registry:
+    db: { url: "jdbc:postgresql://postgres.db.svc:5432/asset_registry" }
+  machine-health:
+    db: { url: "jdbc:postgresql://postgres.db.svc:5432/machine_health" }
+  maintenance:
+    db: { url: "jdbc:postgresql://postgres.db.svc:5432/maintenance" }
+  notification:
+    db: { url: "jdbc:postgresql://postgres.db.svc:5432/notification" }
+    # Mail relay outside the cluster and the chat webhook endpoint.
+    egress:
+      - to: [{ ipBlock: { cidr: 10.20.0.25/32 } }]
+        ports: [{ port: 587, protocol: TCP }]
+      - to: [{ ipBlock: { cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16] } }]
+        ports: [{ port: 443, protocol: TCP }]
+  reliability:
+    db: { url: "jdbc:postgresql://postgres.db.svc:5432/reliability" }
+  inventory:
+    db: { url: "jdbc:postgresql://postgres.db.svc:5432/inventory" }
+
+jvm:
+  autoscaling:
+    enabled: true
+
+ingress:
+  className: nginx
+  host: forgeflow.example.com
+  tlsSecretName: forgeflow-tls
+  certManager:
+    clusterIssuer: letsencrypt-prod
+
+monitoring:
+  serviceMonitor:
+    enabled: true
+    labels: { release: kube-prometheus-stack }
+  prometheusRule:
+    enabled: true
+    labels: { release: kube-prometheus-stack }
+
+intel:
+  modelRegistry:
+    storageClassName: shared-rwx
+    accessMode: ReadWriteMany

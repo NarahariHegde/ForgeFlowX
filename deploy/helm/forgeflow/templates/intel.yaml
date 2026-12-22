@@ -1,0 +1,176 @@
+{{- $claim := .Values.intel.modelRegistry.existingClaim | default "forgeflow-models" }}
+{{- if not .Values.intel.modelRegistry.existingClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $claim }}
+  labels:
+    {{- include "forgeflow.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep   # models and their audit trail outlive a release
+spec:
+  accessModes: [{{ .Values.intel.modelRegistry.accessMode }}]
+  {{- with .Values.intel.modelRegistry.storageClassName }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.intel.modelRegistry.size }}
+---
+{{- end }}
+{{- range $name, $spec := dict "model-api" (dict "command" "serve" "replicas" .Values.intel.modelApi.replicas "resources" .Values.intel.modelApi.resources "http" true) "scorer" (dict "command" "score-stream" "replicas" 1 "resources" .Values.intel.scorer.resources "http" false) }}
+{{- $ctx := dict "root" $ "name" $name }}
+{{ include "forgeflow.serviceAccount" $ctx }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "forgeflow.labels" $ | nindent 4 }}
+    {{- include "forgeflow.selector" $ctx | nindent 4 }}
+spec:
+  replicas: {{ $spec.replicas }}
+  selector:
+    matchLabels:
+      {{- include "forgeflow.selector" $ctx | nindent 6 }}
+  {{- if not $spec.http }}
+  strategy:
+    type: Recreate   # never two scorers at once: window state is per process
+  {{- end }}
+  template:
+    metadata:
+      labels:
+        {{- include "forgeflow.labels" $ | nindent 8 }}
+        {{- include "forgeflow.selector" $ctx | nindent 8 }}
+      {{- if $spec.http }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /metrics
+        prometheus.io/port: "8000"
+      {{- end }}
+    spec:
+      serviceAccountName: forgeflow-{{ $name }}
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "forgeflow.podSecurityContext" $ | nindent 8 }}
+        fsGroup: 10001
+      {{- include "forgeflow.scheduling" $ | nindent 6 }}
+      containers:
+        - name: {{ $name }}
+          image: {{ include "forgeflow.image" (dict "root" $ "image" $.Values.intel.image) }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          args: [{{ $spec.command | quote }}]
+          env:
+            {{- if not $spec.http }}
+            {{- include "forgeflow.kafkaEnv" (dict "root" $ "name" $name "kafka" $.Values.intel.scorer.kafka) | nindent 12 }}
+            {{- end }}
+            - name: MODEL_REGISTRY_DIR
+              value: /models
+          {{- if $spec.http }}
+          ports:
+            - name: http
+              containerPort: 8000
+          livenessProbe:
+            httpGet: { path: /health/live, port: http }
+          readinessProbe:
+            httpGet: { path: /health/ready, port: http }   # not ready until a model has been promoted
+            periodSeconds: 5
+          {{- end }}
+          resources:
+            {{- toYaml $spec.resources | nindent 12 }}
+          securityContext:
+            {{- include "forgeflow.containerSecurityContext" $ | nindent 12 }}
+          volumeMounts:
+            - { name: models, mountPath: /models, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+            {{- if not $spec.http }}
+            {{- include "forgeflow.kafkaCaMount" $ | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: {{ $claim }}
+        - name: tmp
+          emptyDir: {}
+        {{- if not $spec.http }}
+        {{- include "forgeflow.kafkaCaVolume" $ | nindent 8 }}
+        {{- end }}
+---
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: model-api
+  labels:
+    {{- include "forgeflow.labels" . | nindent 4 }}
+    {{- include "forgeflow.selector" (dict "root" . "name" "model-api") | nindent 4 }}
+spec:
+  selector:
+    {{- include "forgeflow.selector" (dict "root" . "name" "model-api") | nindent 4 }}
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+{{- with .Values.intel.training }}
+{{- if .enabled }}
+{{- $ctx := dict "root" $ "name" "model-training" }}
+---
+{{ include "forgeflow.serviceAccount" $ctx }}
+---
+# Trains a candidate model into the registry. It never promotes: a person reviews the report and runs
+# `promote` (see NOTES). Suspended by default, so it runs only when started by hand or by un-suspending it.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: model-training
+  labels:
+    {{- include "forgeflow.labels" $ | nindent 4 }}
+    {{- include "forgeflow.selector" $ctx | nindent 4 }}
+spec:
+  schedule: {{ .schedule | quote }}
+  suspend: {{ .suspend }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 7200
+      ttlSecondsAfterFinished: 604800
+      template:
+        metadata:
+          labels:
+            {{- include "forgeflow.labels" $ | nindent 12 }}
+            {{- include "forgeflow.selector" $ctx | nindent 12 }}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: forgeflow-model-training
+          automountServiceAccountToken: false
+          securityContext:
+            {{- include "forgeflow.podSecurityContext" $ | nindent 12 }}
+            fsGroup: 10001
+          {{- include "forgeflow.scheduling" $ | nindent 10 }}
+          containers:
+            - name: train
+              image: {{ include "forgeflow.image" (dict "root" $ "image" $.Values.intel.image) }}
+              imagePullPolicy: {{ $.Values.image.pullPolicy }}
+              args: {{ toJson .args }}
+              env:
+                - name: MODEL_REGISTRY_DIR
+                  value: /models
+              resources:
+                {{- toYaml .resources | nindent 16 }}
+              securityContext:
+                {{- include "forgeflow.containerSecurityContext" $ | nindent 16 }}
+              volumeMounts:
+                - { name: models, mountPath: /models }
+                - { name: tmp, mountPath: /tmp }
+          volumes:
+            - name: models
+              persistentVolumeClaim:
+                claimName: {{ $.Values.intel.modelRegistry.existingClaim | default "forgeflow-models" }}
+            - name: tmp
+              emptyDir: {}
+{{- end }}
+{{- end }}

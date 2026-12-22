@@ -1,0 +1,15 @@
+spring:
+  application:
+    name: inventory-service
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:55432/inventory}
+    username: ${DB_USER:inventory}
+    password: ${DB_PASSWORD:}
+
+server:
+  port: 8085
+
+inventory:
+  topics:
+    work-orders: forgeflow.maintenance.work-orders.v1
+    parts: forgeflow.inventory.parts.v1

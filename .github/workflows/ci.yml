@@ -1,0 +1,206 @@
+# Build, test and publish every part of ForgeFlow X.
+#
+#   pull request  -> every check; nothing is published
+#   push to main  -> every check, then images tagged with the commit SHA
+#   tag vX.Y.Z    -> every check, then images tagged X.Y.Z, X.Y and the SHA, and a GitHub release
+#
+# Deployment is a separate, manually started and approved workflow: see deploy.yml.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io/${{ github.repository_owner }}
+
+jobs:
+  intelligence:
+    name: Python tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the test stage (fails when a test fails)
+        run: docker build --target test intelligence
+
+  services:
+    name: Java build, unit and integration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+      # Integration tests start PostgreSQL through Testcontainers; the runner provides Docker.
+      - run: mvn -B -ntp verify
+        working-directory: services
+      - name: Test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: java-test-reports
+          path: services/**/target/*-reports/
+          if-no-files-found: ignore
+
+  web:
+    name: Web type-check, tests and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  chart:
+    name: Helm chart lint and schema validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - run: helm lint deploy/helm/forgeflow -f deploy/helm/forgeflow/ci/example-values.yaml
+      - name: Render and validate against the Kubernetes API schemas
+        run: |
+          helm template forgeflow deploy/helm/forgeflow -n forgeflow \
+            -f deploy/helm/forgeflow/ci/example-values.yaml > rendered.yaml
+          # Operator resources (Strimzi, Prometheus Operator) are checked against the community CRD catalog.
+          docker run --rm -v "$PWD:/work" ghcr.io/yannh/kubeconform:v0.7.0 \
+            -strict -summary -kubernetes-version 1.33.0 \
+            -schema-location default \
+            -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+            /work/rendered.yaml
+
+  end-to-end:
+    name: Full stack smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    needs: [intelligence, services, web]
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up -d --build --wait --wait-timeout 600
+      - name: Train and promote a model
+        run: |
+          docker compose run --rm intel train
+          docker compose run --rm intel promote --approver ci --reason "pipeline smoke test"
+      - run: bash scripts/e2e-smoke.sh
+      - name: Container logs
+        if: failure()
+        run: docker compose logs --no-color --tail 200
+      - name: Stop the stack
+        if: always()
+        run: docker compose down --volumes
+
+  images:
+    name: Publish ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [chart, end-to-end]
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write          # build provenance
+      security-events: write   # vulnerability report in the Security tab
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: forgeflow-intel, context: intelligence, target: runtime, service: "" }
+          - { image: forgeflow-web, context: web, target: "", service: "" }
+          - { image: forgeflow-asset-registry, context: services, target: "", service: asset-registry-service }
+          - { image: forgeflow-machine-health, context: services, target: "", service: machine-health-service }
+          - { image: forgeflow-maintenance, context: services, target: "", service: maintenance-service }
+          - { image: forgeflow-notification, context: services, target: "", service: notification-service }
+          - { image: forgeflow-reliability, context: services, target: "", service: reliability-service }
+          - { image: forgeflow-inventory, context: services, target: "", service: inventory-service }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Always the commit SHA, so a deployment names exactly what it runs; releases add their version.
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ matrix.image }}
+          tags: |
+            type=sha,format=long,prefix=
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+          labels: |
+            org.opencontainers.image.title=${{ matrix.image }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          target: ${{ matrix.target }}
+          build-args: SERVICE=${{ matrix.service }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+      - name: Scan the image for known vulnerabilities
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ matrix.image }}:${{ github.sha }}
+          format: sarif
+          output: trivy.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy.sarif
+          category: image-${{ matrix.image }}
+
+  release:
+    name: GitHub release
+    runs-on: ubuntu-latest
+    needs: images
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create the release with generated notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          {
+            echo "Images (also tagged with commit \`${GITHUB_SHA}\`):"
+            echo
+            for image in forgeflow-web forgeflow-intel forgeflow-asset-registry forgeflow-machine-health forgeflow-maintenance; do
+              echo "- \`${REGISTRY}/${image}:${TAG#v}\`"
+            done
+          } > notes.md
+          gh release create "$TAG" --title "$TAG" --generate-notes --notes-file notes.md --verify-tag

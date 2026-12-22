@@ -1,0 +1,81 @@
+{{- if .Values.kafka.strimzi.enabled }}
+{{- $k := .Values.kafka }}
+{{- $ns := $k.strimzi.namespace | default .Release.Namespace }}
+{{- $cluster := required "kafka.strimzi.cluster is required when kafka.strimzi.enabled" $k.strimzi.cluster }}
+{{- $consumed := list }}
+{{- range $svc := .Values.services }}{{ $consumed = concat $consumed ($svc.kafka.consumes | default list) }}{{ end }}
+{{- $consumed = concat $consumed .Values.intel.scorer.kafka.consumes | uniq }}
+{{- range $topic, $t := $k.topics }}
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: {{ $topic | replace "." "-" }}
+  namespace: {{ $ns }}
+  labels:
+    strimzi.io/cluster: {{ $cluster }}
+    {{- include "forgeflow.labels" $ | nindent 4 }}
+spec:
+  topicName: {{ $topic }}
+  partitions: {{ $t.partitions }}
+  replicas: {{ $k.strimzi.replicas }}
+  config:
+    min.insync.replicas: {{ $k.strimzi.minInsyncReplicas }}
+    retention.ms: {{ mul $t.retentionHours 3600000 }}
+    cleanup.policy: delete
+{{- if has $topic $consumed }}
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: {{ include "forgeflow.dlq" $topic | replace "." "-" }}
+  namespace: {{ $ns }}
+  labels:
+    strimzi.io/cluster: {{ $cluster }}
+    {{- include "forgeflow.labels" $ | nindent 4 }}
+spec:
+  topicName: {{ include "forgeflow.dlq" $topic }}
+  partitions: 1
+  replicas: {{ $k.strimzi.replicas }}
+  config:
+    min.insync.replicas: {{ $k.strimzi.minInsyncReplicas }}
+    retention.ms: {{ mul $k.deadLetterRetentionHours 3600000 }}
+{{- end }}
+{{- end }}
+{{- /* One SCRAM user per workload, allowed exactly its topics: least privilege on the event backbone. */}}
+{{- $workloads := dict }}
+{{- range $name, $svc := .Values.services }}{{ $_ := set $workloads $name $svc.kafka }}{{ end }}
+{{- $_ := set $workloads "scorer" .Values.intel.scorer.kafka }}
+{{- range $name, $kafka := $workloads }}
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaUser
+metadata:
+  name: forgeflow-{{ $name }}
+  namespace: {{ $ns }}
+  labels:
+    strimzi.io/cluster: {{ $cluster }}
+    {{- include "forgeflow.labels" $ | nindent 4 }}
+spec:
+  authentication:
+    type: {{ $k.security.saslMechanism | lower }}
+  authorization:
+    type: simple
+    acls:
+      {{- range $kafka.consumes }}
+      - resource: { type: topic, name: {{ . }}, patternType: literal }
+        operations: [Read, Describe]
+      - resource: { type: topic, name: {{ include "forgeflow.dlq" . }}, patternType: literal }
+        operations: [Write, Describe]
+      {{- end }}
+      {{- range $kafka.produces }}
+      - resource: { type: topic, name: {{ . }}, patternType: literal }
+        operations: [Write, Describe]
+      {{- end }}
+      {{- if $kafka.consumes }}
+      # Prefix: machine-health also uses per-instance groups (<group>.telemetry.<uuid>).
+      - resource: { type: group, name: {{ $kafka.group }}, patternType: prefix }
+        operations: [Read, Describe]
+      {{- end }}
+{{- end }}
+{{- end }}

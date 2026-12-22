@@ -1,0 +1,82 @@
+# Deploys published images to a Kubernetes environment with Helm. Started by hand, never by a push.
+#
+# Set up once per environment (Settings -> Environments -> staging / production):
+#   - required reviewers, so a person approves each deployment
+#   - secret KUBE_CONFIG: a kubeconfig for a namespace-scoped deploy account
+#   - secret HELM_VALUES: the environment's values file (start from deploy/helm/forgeflow/ci/example-values.yaml)
+name: deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Where to deploy
+        type: choice
+        options: [staging, production]
+        required: true
+      version:
+        description: Image tag to deploy (a release version such as 1.4.0, or a full commit SHA)
+        type: string
+        required: true
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false   # never interrupt a running rollout
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.version }} to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: ${{ inputs.environment }}
+    env:
+      REGISTRY: ghcr.io/${{ github.repository_owner }}
+      NAMESPACE: forgeflow
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - uses: azure/setup-kubectl@v4
+
+      - name: Check that every image of this version exists
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          for image in forgeflow-web forgeflow-intel forgeflow-asset-registry forgeflow-machine-health forgeflow-maintenance \
+                       forgeflow-notification forgeflow-reliability forgeflow-inventory; do
+            docker manifest inspect "$REGISTRY/$image:$VERSION" > /dev/null || { echo "missing: $REGISTRY/$image:$VERSION"; exit 1; }
+          done
+
+      - name: Configure cluster access
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+          HELM_VALUES: ${{ secrets.HELM_VALUES }}
+        run: |
+          mkdir -p ~/.kube
+          printf '%s' "$KUBE_CONFIG" > ~/.kube/config
+          chmod 600 ~/.kube/config
+          printf '%s' "$HELM_VALUES" > values.yaml
+
+      # --atomic rolls back on its own when the release does not become ready in time.
+      - name: Helm upgrade
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          helm upgrade --install forgeflow deploy/helm/forgeflow -n "$NAMESPACE" --create-namespace \
+            --atomic --wait --timeout 10m \
+            -f values.yaml \
+            --set image.registry="$REGISTRY" --set image.tag="$VERSION"
+
+      - name: Show what is running
+        if: always()
+        run: |
+          helm history forgeflow -n "$NAMESPACE" --max 5 || true
+          kubectl get deploy,pods -n "$NAMESPACE" -o wide || true
+
+      - name: Remove credentials from the runner
+        if: always()
+        run: rm -f ~/.kube/config values.yaml

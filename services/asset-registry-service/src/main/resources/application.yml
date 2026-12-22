@@ -1,0 +1,15 @@
+spring:
+  application:
+    name: asset-registry-service
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:55432/asset_registry}
+    username: ${DB_USER:asset_registry}
+    password: ${DB_PASSWORD:}
+
+server:
+  port: 8081
+
+asset-registry:
+  topics:
+    predictions: forgeflow.predictions.machine-anomaly.v1
+    assets: forgeflow.assets.machines.v1
